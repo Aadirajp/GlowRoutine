@@ -21,8 +21,12 @@ class AppUpdatePolicyTest {
     @Test
     fun `compares semantic version tags accurately`() {
         assertTrue(AppUpdatePolicy.isNewerVersion("v1.1", "1.0"))
+        assertTrue(AppUpdatePolicy.isNewerVersion("v3.14", "1.1"))
+        assertTrue(AppUpdatePolicy.isNewerVersion("v3.15", "3.14"))
+        assertTrue(AppUpdatePolicy.isNewerVersion("v4.0", "3.15"))
         assertTrue(AppUpdatePolicy.isNewerVersion("v1.0.1", "1.0"))
         assertTrue(AppUpdatePolicy.isNewerVersion("v2.0.0", "1.9.9"))
+        assertFalse(AppUpdatePolicy.isNewerVersion("v3.14", "3.14"))
         assertFalse(AppUpdatePolicy.isNewerVersion("v1.0", "1.0"))
         assertFalse(AppUpdatePolicy.isNewerVersion("v1.0.0", "1.0"))
         assertFalse(AppUpdatePolicy.isNewerVersion("v0.9", "1.0"))

@@ -20,11 +20,9 @@ class GlowDatabaseHelper(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val _recordsFlow = MutableStateFlow<Map<String, DailyRecord>>(emptyMap())
-    private val _photosFlow = MutableStateFlow<List<PhotoQueueItem>>(emptyList())
 
-    val recordsFlow: Flow<Map<String, DailyRecord>> = _recordsFlow.asStateFlow()
-    val photosFlow: Flow<List<PhotoQueueItem>> = _photosFlow.asStateFlow()
+    val recordsFlow: Flow<Map<String, DailyRecord>> = sharedRecordsFlow.asStateFlow()
+    val photosFlow: Flow<List<PhotoQueueItem>> = sharedPhotosFlow.asStateFlow()
 
     init {
         refreshFlows()
@@ -335,8 +333,8 @@ class GlowDatabaseHelper(context: Context) :
     }
 
     private fun refreshFlows() {
-        _recordsFlow.value = getAllRecords().associateBy { it.date }
-        _photosFlow.value = getAllPhotos()
+        sharedRecordsFlow.value = getAllRecords().associateBy { it.date }
+        sharedPhotosFlow.value = getAllPhotos()
     }
 
     companion object {
@@ -344,5 +342,8 @@ class GlowDatabaseHelper(context: Context) :
         private const val DB_VERSION = 2
         private const val TABLE_RECORDS = "daily_records"
         private const val TABLE_PHOTOS = "photo_sync_queue"
+
+        private val sharedRecordsFlow = MutableStateFlow<Map<String, DailyRecord>>(emptyMap())
+        private val sharedPhotosFlow = MutableStateFlow<List<PhotoQueueItem>>(emptyList())
     }
 }

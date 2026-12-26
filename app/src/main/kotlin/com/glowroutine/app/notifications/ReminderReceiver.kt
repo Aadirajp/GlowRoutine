@@ -8,6 +8,7 @@ import android.content.Intent
 import androidx.core.app.NotificationCompat
 import com.glowroutine.app.MainActivity
 import com.glowroutine.app.R
+import com.glowroutine.app.data.drive.DriveSyncWorker
 import com.glowroutine.app.data.local.GlowDatabaseHelper
 import com.glowroutine.app.data.local.PreferencesManager
 import com.glowroutine.app.data.local.RoutineCatalogue
@@ -151,6 +152,8 @@ class ReminderReceiver : BroadcastReceiver() {
                         channelId = notifChannelId,
                         title = title,
                         body = body,
+                        slot = slot,
+                        completedStepIds = record.completedStepIds,
                         openPlanTomorrow = slot == RoutineSlot.EVENING,
                     )
                 }
@@ -181,8 +184,74 @@ class ReminderReceiver : BroadcastReceiver() {
                     channelId = notifChannelId,
                     title = baseTitle,
                     body = enrichedBody,
+                    slot = slot,
+                    completedStepIds = record.completedStepIds,
                     openPlanTomorrow = slot == RoutineSlot.EVENING,
                 )
+            }
+
+            ACTION_MARK_STEP_DONE -> {
+                val targetDate = intent.getStringExtra(EXTRA_DATE) ?: today
+                val stepId = intent.getStringExtra(EXTRA_STEP_ID) ?: return
+                val notificationId = intent.getIntExtra(
+                    EXTRA_NOTIFICATION_ID,
+                    ReminderScheduler.primaryNotificationId(slot),
+                )
+                val currentRecord = db.getOrCreateRecord(targetDate)
+                val updatedRecord = if (stepId !in currentRecord.completedStepIds) {
+                    db.toggleStep(targetDate, stepId)
+                } else {
+                    currentRecord
+                }
+                DriveSyncWorker.enqueueSync(context)
+
+                val allSteps = RoutineCatalogue.stepsForSlot(slot)
+                val remainingSteps = allSteps.filter { it.id !in updatedRecord.completedStepIds }
+                val schedule = prefs.getSchedules()[slot]
+                val notifChannelId = SoundCatalogue.notificationChannelId(
+                    schedule?.notificationSoundId ?: RoutineSchedule.DEFAULT_NOTIFICATION_SOUND_ID
+                )
+
+                if (remainingSteps.isEmpty()) {
+                    scheduler.cancelFollowUps(slot, targetDate)
+                    val slotName = slot.title.lowercase().replaceFirstChar { it.uppercase() }
+                    val doneBody = if (slot == RoutineSlot.EVENING) {
+                        "Evening skincare done! Tap to plan tomorrow & protect 8hr sleep."
+                    } else {
+                        "All $slotName skincare steps checked off — follow-ups cancelled!"
+                    }
+                    postReminderNotification(
+                        context = context,
+                        notificationId = notificationId,
+                        channelId = notifChannelId,
+                        title = "$slotName skincare complete! ✨",
+                        body = doneBody,
+                        openPlanTomorrow = slot == RoutineSlot.EVENING,
+                        silentUpdate = true,
+                        autoTimeoutMs = 8_000L,
+                    )
+                } else {
+                    val slotName = slot.title.lowercase().replaceFirstChar { it.uppercase() }
+                    val leftWord = if (remainingSteps.size == 1) "1 step left" else "${remainingSteps.size} steps left"
+                    val extra = if (slot == RoutineSlot.MORNING) {
+                        " • ${DailyTaskPolicy.buildMorningTaskSummary(updatedRecord.plannedTasks)}"
+                    } else if (slot == RoutineSlot.EVENING) {
+                        " • Plan tomorrow & 8hr sleep"
+                    } else {
+                        ""
+                    }
+                    postReminderNotification(
+                        context = context,
+                        notificationId = notificationId,
+                        channelId = notifChannelId,
+                        title = "$slotName skincare ($leftWord)",
+                        body = "Tap a button below to check off the next step$extra",
+                        slot = slot,
+                        completedStepIds = updatedRecord.completedStepIds,
+                        openPlanTomorrow = slot == RoutineSlot.EVENING,
+                        silentUpdate = true,
+                    )
+                }
             }
         }
     }
@@ -261,7 +330,11 @@ class ReminderReceiver : BroadcastReceiver() {
         channelId: String,
         title: String,
         body: String,
+        slot: RoutineSlot? = null,
+        completedStepIds: Set<String> = emptySet(),
         openPlanTomorrow: Boolean = false,
+        silentUpdate: Boolean = false,
+        autoTimeoutMs: Long? = null,
     ) {
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -275,31 +348,74 @@ class ReminderReceiver : BroadcastReceiver() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = NotificationCompat.Builder(context, channelId)
+        val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(silentUpdate)
+            .setSilent(silentUpdate)
             .setContentIntent(contentPi)
-            .build()
+
+        if (autoTimeoutMs != null) {
+            builder.setTimeoutAfter(autoTimeoutMs)
+        }
+
+        // Android shows up to 3 action buttons per notification. Show the first 3 remaining
+        // steps so users can tick off every skincare step right from the notification shade.
+        if (slot != null) {
+            val today = LocalDate.now().toString()
+            val remainingSteps = RoutineCatalogue.stepsForSlot(slot)
+                .filter { it.id !in completedStepIds }
+                .take(3)
+            remainingSteps.forEachIndexed { idx, step ->
+                val actionIntent = Intent(context, ReminderReceiver::class.java).apply {
+                    action = ACTION_MARK_STEP_DONE
+                    putExtra(EXTRA_SLOT, slot.name)
+                    putExtra(EXTRA_STEP_ID, step.id)
+                    putExtra(EXTRA_DATE, today)
+                    putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+                }
+                val requestCode = 4000 + slot.ordinal * 20 + step.stepNumber
+                val actionPi = PendingIntent.getBroadcast(
+                    context,
+                    requestCode,
+                    actionIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                builder.addAction(0, shortStepActionLabel(step.id), actionPi)
+            }
+        }
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(notificationId, notification)
+        nm.notify(notificationId, builder.build())
     }
 
     companion object {
         const val ACTION_PRIMARY_TRIGGER = "com.glowroutine.app.ACTION_PRIMARY_TRIGGER"
         const val ACTION_FOLLOWUP_TRIGGER = "com.glowroutine.app.ACTION_FOLLOWUP_TRIGGER"
         const val ACTION_BEDTIME_REMINDER = "com.glowroutine.app.ACTION_BEDTIME_REMINDER"
+        const val ACTION_MARK_STEP_DONE = "com.glowroutine.app.ACTION_MARK_STEP_DONE"
         const val EXTRA_SLOT = "extra_slot"
         const val EXTRA_MODE = "extra_mode"
         const val EXTRA_DATE = "extra_date"
         const val EXTRA_ATTEMPT = "extra_attempt"
         const val EXTRA_IS_TEST = "extra_is_test"
+        const val EXTRA_STEP_ID = "extra_step_id"
+        const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
         const val EXTRA_ALARM_SOUND_ID = "extra_alarm_sound_id"
         const val EXTRA_CUSTOM_ALARM_URI = "extra_custom_alarm_uri"
         const val EXTRA_CUSTOM_ALARM_NAME = "extra_custom_alarm_name"
+
+        fun shortStepActionLabel(stepId: String): String = when (stepId) {
+            RoutineCatalogue.STEP_AM_CLEANSE -> "✓ Rinse"
+            RoutineCatalogue.STEP_AM_ESSENCE, RoutineCatalogue.STEP_PM_ESSENCE -> "✓ Essence"
+            RoutineCatalogue.STEP_AM_CREAM, RoutineCatalogue.STEP_PM_CREAM -> "✓ CeraVe"
+            RoutineCatalogue.STEP_AM_SPF, RoutineCatalogue.STEP_MIDDAY_SPF -> "✓ SPF"
+            RoutineCatalogue.STEP_PM_CLEANSE -> "✓ Cleanse"
+            else -> "✓ Done"
+        }
     }
 }
