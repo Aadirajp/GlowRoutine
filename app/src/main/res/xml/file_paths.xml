@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="progress_photos" path="progress_photos/" />
+    <files-path name="backups" path="." />
+    <cache-path name="apk_updates" path="updates/" />
+</paths>
